@@ -2,9 +2,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from vision_service.contracts.callbacks import (
+    EvidencePhase,
+    RuleEventStatus,
+    ZoneTrackingDelta,
+)
 from vision_service.contracts.catalog import EntityDescriptor
-from vision_service.contracts.callbacks import EvidencePhase, RuleEventStatus
-from vision_service.contracts.control import KeyEntityId
+from vision_service.contracts.control import KeyEntityId, ZoneRect
 
 
 @dataclass(slots=True, frozen=True)
@@ -28,3 +32,18 @@ class RuleEvent:
     event_id: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     evidence: tuple[EventEvidence, ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
+class RuleZoneUpdate:
+    rule_id: str
+    camera_device_id: str
+    observed_at: datetime
+    delta: ZoneTrackingDelta
+    previous_zone: ZoneRect
+    zone: ZoneRect
+    track_id: str | None = None
+    entity: EntityDescriptor | None = None
+    confidence: float | None = None
+    update_id: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)

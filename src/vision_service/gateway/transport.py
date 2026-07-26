@@ -7,6 +7,7 @@ from vision_service.contracts import (
     EvidenceCallbackPayload,
     EventCallbackPayload,
     RuntimeStatusPayload,
+    ZoneUpdateCallbackPayload,
 )
 
 
@@ -18,6 +19,8 @@ class GatewayTransport(Protocol):
     async def send_status(self, payload: RuntimeStatusPayload) -> None: ...
 
     async def send_events(self, payload: EventCallbackPayload) -> None: ...
+
+    async def send_zone_updates(self, payload: ZoneUpdateCallbackPayload) -> None: ...
 
     async def send_evidence(self, payload: EvidenceCallbackPayload) -> None: ...
 
@@ -74,6 +77,12 @@ class GatewayWebSocketTransport:
     async def send_events(self, payload: EventCallbackPayload) -> None:
         await self.send_message(
             type="rule_events",
+            payload=payload.model_dump(mode="json", exclude_none=True),
+        )
+
+    async def send_zone_updates(self, payload: ZoneUpdateCallbackPayload) -> None:
+        await self.send_message(
+            type="rule_zone_updates",
             payload=payload.model_dump(mode="json", exclude_none=True),
         )
 

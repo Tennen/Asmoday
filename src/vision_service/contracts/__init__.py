@@ -6,6 +6,9 @@ from vision_service.contracts.callbacks import (
     EventRecord,
     NormalizedBoundingBox,
     RuntimeStatusPayload,
+    ZoneTrackingDelta,
+    ZoneUpdateCallbackPayload,
+    ZoneUpdateRecord,
 )
 from vision_service.contracts.catalog import CatalogResponse, EntityDescriptor
 from vision_service.contracts.control import (
@@ -17,6 +20,7 @@ from vision_service.contracts.control import (
     RTSPSource,
     SyncRequest,
     VisionRule,
+    ZoneTrackingConfig,
     ZoneRect,
 )
 from vision_service.contracts.models import (
@@ -60,5 +64,9 @@ __all__ = [
     "SyncAppliedPayload",
     "VisionRule",
     "WebSocketEnvelope",
+    "ZoneTrackingConfig",
+    "ZoneTrackingDelta",
     "ZoneRect",
+    "ZoneUpdateCallbackPayload",
+    "ZoneUpdateRecord",
 ]

@@ -56,6 +56,31 @@ The service is responsible for:
 - OpenCV for frame access and image encoding
 - pytest for tests
 
+## Local Service Operations
+
+Use `tool/asmoday-service.sh` for silent local service management instead of
+manually killing the 8081 listener.
+
+- `tool/asmoday-service.sh status`
+  Shows whether Asmoday is running on the configured port.
+- `tool/asmoday-service.sh start`
+  Starts `uv run vision-service` in the background and writes logs under
+  `data/runtime/vision-service.log`.
+- `tool/asmoday-service.sh stop`
+  Stops the managed PID, or a matching `vision-service`/`vision_service`
+  listener on the configured port.
+- `tool/asmoday-service.sh restart`
+  Stops then starts the service. `redeploy` is an alias.
+- `tool/asmoday-service.sh logs [lines]`
+  Prints the last service log lines.
+
+The script defaults to `VISION_SERVICE_PORT=8081` semantics and stores runtime
+files under `data/runtime/`. Override with `VISION_SERVICE_PORT`,
+`ASMODAY_PORT`, `ASMODAY_RUNTIME_DIR`, `ASMODAY_PID_FILE`, or
+`ASMODAY_LOG_FILE` when needed. If the configured port is occupied by a process
+that does not look like Asmoday, the script must report `port_in_use` rather
+than killing it.
+
 ## Service Design Rules
 
 ### Contract fidelity

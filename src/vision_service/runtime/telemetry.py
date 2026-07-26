@@ -5,8 +5,10 @@ from vision_service.contracts import (
     EvidenceCapture,
     EventCallbackPayload,
     EventRecord,
+    ZoneUpdateCallbackPayload,
+    ZoneUpdateRecord,
 )
-from vision_service.runtime.events import RuleEvent
+from vision_service.runtime.events import RuleEvent, RuleZoneUpdate
 
 
 def build_event_callback_payload(
@@ -27,6 +29,30 @@ def build_event_callback_payload(
                 key_entity_id=event.key_entity_id,
                 entities=list(event.entities) or None,
                 metadata=event.metadata or None,
+            )
+        ]
+    )
+
+
+def build_zone_update_callback_payload(
+    *,
+    update: RuleZoneUpdate,
+    update_id: str,
+) -> ZoneUpdateCallbackPayload:
+    return ZoneUpdateCallbackPayload(
+        updates=[
+            ZoneUpdateRecord(
+                update_id=update_id,
+                rule_id=update.rule_id,
+                camera_device_id=update.camera_device_id,
+                observed_at=update.observed_at,
+                track_id=update.track_id,
+                entity=update.entity,
+                confidence=update.confidence,
+                delta=update.delta,
+                previous_zone=update.previous_zone,
+                zone=update.zone,
+                metadata=update.metadata or None,
             )
         ]
     )

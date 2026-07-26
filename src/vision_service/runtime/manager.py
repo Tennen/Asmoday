@@ -10,10 +10,11 @@ from vision_service.contracts import (
     VisionRule,
 )
 from vision_service.gateway.transport import GatewayTransport, GatewayTransportError
-from vision_service.runtime.events import RuleEvent
+from vision_service.runtime.events import RuleEvent, RuleZoneUpdate
 from vision_service.runtime.telemetry import (
     build_evidence_callback_payload,
     build_event_callback_payload,
+    build_zone_update_callback_payload,
 )
 from vision_service.settings import Settings
 from vision_service.vision.analysis import AnalyzedFrameStream, SharedInferenceStream
@@ -369,6 +370,52 @@ class RuntimeManager:
         )
         return event_id
 
+    async def report_zone_update(self, update: RuleZoneUpdate) -> str:
+        async with self._lock:
+            desired_state = self._desired_state
+            transport = self._transport if self._accepting_telemetry else None
+
+        update_id = update.update_id or self._new_zone_update_id()
+        if transport is None:
+            return update_id
+        if desired_state is None:
+            raise RuntimeError("cannot emit zone updates before configuration is applied")
+
+        try:
+            await transport.send_zone_updates(
+                build_zone_update_callback_payload(
+                    update=update,
+                    update_id=update_id,
+                )
+            )
+        except GatewayTransportError as exc:
+            logger.warning(
+                "zone update delivery failed rule_id=%s camera_device_id=%s "
+                "update_id=%s track_id=%s error=%s",
+                update.rule_id,
+                update.camera_device_id,
+                update_id,
+                update.track_id,
+                exc,
+            )
+            async with self._lock:
+                self._last_delivery_error = str(exc)
+            raise
+
+        async with self._lock:
+            self._last_delivery_error = None
+        logger.info(
+            "delivered zone update rule_id=%s camera_device_id=%s update_id=%s "
+            "track_id=%s delta=(%.4f,%.4f)",
+            update.rule_id,
+            update.camera_device_id,
+            update_id,
+            update.track_id,
+            update.delta.x,
+            update.delta.y,
+        )
+        return update_id
+
     async def _status_loop(self) -> None:
         while True:
             await asyncio.sleep(self._settings.status_interval_seconds)
@@ -379,6 +426,9 @@ class RuntimeManager:
 
     def _new_event_id(self) -> str:
         return f"{self._settings.event_id_prefix}-{uuid4()}"
+
+    def _new_zone_update_id(self) -> str:
+        return f"vision-zone-{uuid4()}"
 
     async def _current_workers(self) -> list[RuleVisionWorker]:
         async with self._lock:
@@ -483,6 +533,7 @@ class RuntimeManager:
             rule=rule,
             settings=self._settings,
             emit_rule_event=self.report_rule_event,
+            emit_zone_update=self.report_zone_update,
             frame_stream=frame_stream,
         )
 

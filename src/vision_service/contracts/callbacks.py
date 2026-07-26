@@ -4,7 +4,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from vision_service.contracts.catalog import EntityDescriptor
-from vision_service.contracts.control import KeyEntityId
+from vision_service.contracts.control import KeyEntityId, ZoneRect
 
 
 ServiceStatus = Literal["unknown", "healthy", "degraded", "unhealthy", "stopped"]
@@ -58,6 +58,35 @@ class EventCallbackPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     events: list[EventRecord] = Field(min_length=1)
+
+
+class ZoneTrackingDelta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    x: float
+    y: float
+
+
+class ZoneUpdateRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    update_id: str | None = None
+    rule_id: str = Field(min_length=1)
+    camera_device_id: str | None = None
+    observed_at: datetime
+    track_id: str | None = None
+    entity: EntityDescriptor | None = None
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    delta: ZoneTrackingDelta
+    previous_zone: ZoneRect
+    zone: ZoneRect
+    metadata: dict[str, Any] | None = None
+
+
+class ZoneUpdateCallbackPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    updates: list[ZoneUpdateRecord] = Field(min_length=1)
 
 
 class EvidenceCapture(BaseModel):

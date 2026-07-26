@@ -13,6 +13,7 @@ from vision_service.contracts import (
     NormalizedBoundingBox,
     RTSPSource,
     VisionRule,
+    ZoneTrackingConfig,
     ZoneRect,
 )
 from vision_service.runtime.dwell import DwellTransition, EvidenceSample, TrackEvidence
@@ -53,6 +54,7 @@ def build_rule(
     *,
     entity_value: str,
     key_entities: list[KeyEntityReference] | None = None,
+    zone_tracking_enabled: bool = False,
 ) -> VisionRule:
     return VisionRule(
         id="rule-1",
@@ -63,6 +65,7 @@ def build_rule(
         entity_selector=EntitySelector(value=entity_value),
         key_entities=key_entities or [],
         zone=ZoneRect(x=0.1, y=0.1, width=0.8, height=0.8),
+        zone_tracking=ZoneTrackingConfig(enabled=zone_tracking_enabled),
         stay_threshold_seconds=5,
     )
 
@@ -75,11 +78,18 @@ def build_worker(
     settings: Settings | None = None,
     key_entities: list[KeyEntityReference] | None = None,
     key_entity_matcher: object | None = None,
+    zone_tracking_enabled: bool = False,
+    emit_zone_update=None,
 ) -> RuleVisionWorker:
     return RuleVisionWorker(
-        rule=build_rule(entity_value=entity_value, key_entities=key_entities),
+        rule=build_rule(
+            entity_value=entity_value,
+            key_entities=key_entities,
+            zone_tracking_enabled=zone_tracking_enabled,
+        ),
         settings=settings or Settings(),
         emit_rule_event=emit_rule_event,
+        emit_zone_update=emit_zone_update,
         frame_stream=frame_stream or DummyStream(),
         key_entity_matcher=key_entity_matcher,
     )
@@ -277,6 +287,97 @@ async def test_process_frame_does_not_reuse_last_confirmed_tracks_when_detection
     assert worker._current_track_entities == {}
     assert worker._current_track_confidences == {}
     assert worker._current_zone_entities == ()
+
+
+@pytest.mark.asyncio
+async def test_process_frame_emits_zone_update_after_stable_target_shift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    emitted_updates = []
+
+    async def emit_rule_event(event):  # noqa: ANN001, ANN202
+        return "unused"
+
+    async def emit_zone_update(update):  # noqa: ANN001, ANN202
+        emitted_updates.append(update)
+        return "zone-update-1"
+
+    worker = build_worker(
+        entity_value="cat",
+        emit_rule_event=emit_rule_event,
+        emit_zone_update=emit_zone_update,
+        zone_tracking_enabled=True,
+        settings=Settings(
+            zone_tracking_min_shift_ratio=0.01,
+            zone_tracking_confirm_frames=2,
+        ),
+    )
+
+    monkeypatch.setattr(
+        "vision_service.vision.zone.encode_frame",
+        lambda *, frame, jpeg_quality: b"frame",
+    )
+
+    class PassThroughTracker:
+        def update_with_detections(self, detections):  # noqa: ANN001, ANN201
+            return detections
+
+    class FakeDwellTracker:
+        active = False
+
+        def observe(self, *, observed_at, visible_tracks):  # noqa: ANN001, ANN201
+            return None
+
+    def batch_for_center(center_x: float) -> DetectionBatch:
+        half_width = 5
+        left = (center_x * 100) - half_width
+        right = (center_x * 100) + half_width
+        return DetectionBatch(
+            result=FakeResult(np.array(["cat-box"], dtype=object)),
+            detections=sv.Detections(
+                xyxy=np.array([[left, 25, right, 35]], dtype=np.float32),
+                confidence=np.array([0.9], dtype=np.float32),
+                class_id=np.array([0], dtype=np.int32),
+                tracker_id=np.array([7], dtype=np.int32),
+            ),
+            labels={0: "cat"},
+        )
+
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    tracker = PassThroughTracker()
+    dwell_tracker = FakeDwellTracker()
+    observed_at = datetime(2026, 4, 12, 8, 0, tzinfo=UTC)
+
+    await worker._process_frame(
+        tracker=tracker,
+        frame=frame,
+        batch=batch_for_center(0.30),
+        observed_at=observed_at,
+        dwell_tracker=dwell_tracker,  # type: ignore[arg-type]
+    )
+    await worker._process_frame(
+        tracker=tracker,
+        frame=frame,
+        batch=batch_for_center(0.36),
+        observed_at=observed_at,
+        dwell_tracker=dwell_tracker,  # type: ignore[arg-type]
+    )
+    await worker._process_frame(
+        tracker=tracker,
+        frame=frame,
+        batch=batch_for_center(0.37),
+        observed_at=observed_at,
+        dwell_tracker=dwell_tracker,  # type: ignore[arg-type]
+    )
+
+    assert len(emitted_updates) == 1
+    update = emitted_updates[0]
+    assert update.track_id == "7"
+    assert update.entity.value == "cat"
+    assert update.previous_zone.x == pytest.approx(0.1)
+    assert update.delta.x == pytest.approx(0.07)
+    assert update.zone.x == pytest.approx(0.17)
+    assert worker._rule.zone.x == pytest.approx(0.17)
 
 
 @pytest.mark.asyncio

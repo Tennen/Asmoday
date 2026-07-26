@@ -85,6 +85,12 @@ class ZoneRect(BaseModel):
         return self
 
 
+class ZoneTrackingConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+
+
 class VisionRule(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -97,6 +103,7 @@ class VisionRule(BaseModel):
     behavior: str | None = Field(default=None, min_length=1)
     key_entities: list[KeyEntityReference] = Field(default_factory=list)
     zone: ZoneRect
+    zone_tracking: ZoneTrackingConfig = Field(default_factory=ZoneTrackingConfig)
     stay_threshold_seconds: int = Field(ge=1)
 
     @field_validator("behavior", mode="before")

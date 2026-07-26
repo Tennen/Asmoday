@@ -8,7 +8,7 @@ import numpy as np
 
 from vision_service.contracts import EntityDescriptor, VisionRule
 from vision_service.runtime.dwell import DwellTransition, RuleDwellTracker
-from vision_service.runtime.events import RuleEvent
+from vision_service.runtime.events import RuleEvent, RuleZoneUpdate
 from vision_service.settings import Settings
 from vision_service.vision.analysis import AnalyzedFrameStream
 from vision_service.vision.backend import DetectionBatch
@@ -46,11 +46,13 @@ from vision_service.vision.zone import (
     select_target_detections,
     visible_tracks_in_zone,
 )
+from vision_service.vision.zone_tracking import ZoneMovementTracker
 
 logger = logging.getLogger(__name__)
 
 WorkerState = Literal["starting", "running", "stopped", "degraded"]
 EmitRuleEvent = Callable[[RuleEvent], Awaitable[str]]
+EmitZoneUpdate = Callable[[RuleZoneUpdate], Awaitable[str]]
 
 
 @dataclass(slots=True, frozen=True)
@@ -72,12 +74,14 @@ class RuleVisionWorker:
         settings: Settings,
         emit_rule_event: EmitRuleEvent,
         frame_stream: AnalyzedFrameStream,
+        emit_zone_update: EmitZoneUpdate | None = None,
         semantic_checker: SemanticChecker | None = None,
         key_entity_matcher: KeyEntityMatcher | None = None,
     ) -> None:
         self._rule = rule.model_copy(deep=True)
         self._settings = settings
         self._emit_rule_event = emit_rule_event
+        self._emit_zone_update = emit_zone_update
         self._frame_stream = frame_stream
 
         self._state: WorkerState = "starting"
@@ -90,6 +94,7 @@ class RuleVisionWorker:
         self._current_track_confidences: dict[int, float] = {}
         self._current_zone_entities: tuple[EntityDescriptor, ...] = ()
         self._last_roi_observation: ROIOccupancyObservation | None = None
+        self._zone_movement_tracker = ZoneMovementTracker(settings=self._settings)
         self._roi_detector = (
             ROIOccupancyDetector(rule=self._rule, settings=self._settings)
             if self._settings.roi_enabled
@@ -214,6 +219,7 @@ class RuleVisionWorker:
 
                 if result.frame is None:
                     self._last_error = result.error
+                    self._zone_movement_tracker.reset()
                     yolo_was_active = dwell_tracker.active
                     transition = dwell_tracker.observe(
                         observed_at=result.observed_at,
@@ -316,6 +322,7 @@ class RuleVisionWorker:
             self._current_track_confidences = {}
             self._current_zone_entities = ()
             self._last_roi_observation = None
+            self._zone_movement_tracker.reset()
             self._active = False
 
     async def _process_frame(
@@ -346,6 +353,16 @@ class RuleVisionWorker:
                 entity_value=self._rule.entity_selector.value,
             )
             tracked_detections = tracker.update_with_detections(target_detections)
+            zone_update = self._zone_movement_tracker.observe(
+                rule=self._rule,
+                detections=tracked_detections,
+                frame=frame,
+                labels=batch.labels,
+                default_entity=self._default_entity,
+                observed_at=observed_at,
+            )
+            if zone_update is not None:
+                await self._emit_zone_update_safely(zone_update)
             zone_observation = visible_tracks_in_zone(
                 rule=self._rule,
                 detections=tracked_detections,
@@ -449,6 +466,31 @@ class RuleVisionWorker:
         )
         if transition.status == "threshold_met":
             self._emitted_threshold_events += 1
+
+    async def _emit_zone_update_safely(self, update: RuleZoneUpdate) -> None:
+        self._apply_zone_update(update.zone)
+        if self._emit_zone_update is None:
+            return
+        try:
+            await self._emit_zone_update(update)
+        except Exception as exc:  # noqa: BLE001
+            self._last_error = str(exc)
+            logger.warning(
+                "failed to emit zone update rule_id=%s camera_device_id=%s "
+                "track_id=%s error=%s",
+                update.rule_id,
+                update.camera_device_id,
+                update.track_id,
+                exc,
+            )
+
+    def _apply_zone_update(self, zone) -> None:  # noqa: ANN001
+        self._rule = self._rule.model_copy(update={"zone": zone}, deep=True)
+        if self._roi_detector is not None:
+            self._roi_detector = ROIOccupancyDetector(
+                rule=self._rule,
+                settings=self._settings,
+            )
 
     async def _emit_semantic_transition(
         self,

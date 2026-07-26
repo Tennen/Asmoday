@@ -32,6 +32,18 @@ uv run vision-service
 
 Environment variables use the `VISION_SERVICE_` prefix.
 
+For background local service management:
+
+```bash
+tool/asmoday-service.sh restart
+tool/asmoday-service.sh status
+tool/asmoday-service.sh logs
+```
+
+The script defaults to port `8081`, stores PID and log files under
+`data/runtime/`, and refuses to kill unrelated processes that happen to occupy
+the configured port.
+
 ## Environment Management
 
 The service already loads environment files automatically through Pydantic Settings:
