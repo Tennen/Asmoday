@@ -11,6 +11,7 @@ import numpy as np
 
 from vision_service.settings import Settings
 from vision_service.vision.capture import open_rtsp_capture
+from vision_service.vision.minute_snapshots import MinuteSnapshotWriter
 
 logger = logging.getLogger(__name__)
 READ_FAILURE_LOG_INTERVAL = 30
@@ -46,6 +47,7 @@ class SharedRTSPStream:
     def __init__(self, *, url: str, settings: Settings) -> None:
         self._url = url
         self._settings = settings
+        self._minute_snapshots = MinuteSnapshotWriter.for_stream(url, settings)
 
         self._state: StreamState = "starting"
         self._last_frame_at: datetime | None = None
@@ -138,6 +140,8 @@ class SharedRTSPStream:
         else:
             self._state = "stopped"
         finally:
+            if self._minute_snapshots is not None:
+                await self._minute_snapshots.finish()
             self._task = None
             await self._notify_waiters()
             await self._shutdown_executor()
@@ -195,6 +199,8 @@ class SharedRTSPStream:
                         frame=frame,
                         error=None,
                     )
+                    if self._minute_snapshots is not None:
+                        self._minute_snapshots.submit(frame, observed_at)
                     continue
 
                 consecutive_read_failures += 1

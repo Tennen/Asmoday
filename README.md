@@ -92,6 +92,10 @@ Recommended workflow:
   Open timeout passed to `cv2.VideoCapture(...)`.
 - `VISION_SERVICE_RTSP_READ_TIMEOUT_MSEC`
   Read timeout passed to `cv2.VideoCapture(...)`.
+- `VISION_SERVICE_MINUTE_SNAPSHOT_SOURCE`
+  Optional RTSP address for one active stream, written without credentials. When a snapshot directory is configured, Asmoday saves the first available frame per minute from its existing capture.
+- `VISION_SERVICE_MINUTE_SNAPSHOT_DIRECTORY`
+  Local JPEG spool. Files are grouped by local date, and filenames include the time and UTC offset. `tool/archive-minute-snapshots.py` can move completed snapshots to a mounted macOS volume and expire dated archive files.
 - `VISION_SERVICE_PORT`
   HTTP listen port for the service.
 

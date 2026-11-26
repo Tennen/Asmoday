@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     rtsp_reconnect_failure_threshold: int = Field(default=5, ge=1)
     rtsp_reconnect_backoff_seconds: float = Field(default=1.0, gt=0)
     rtsp_reconnect_max_attempts: int = Field(default=3, ge=1)
+    minute_snapshot_source: str | None = None
+    minute_snapshot_directory: Path | None = None
 
     model_directory: Path = Field(
         default_factory=_default_model_directory,
