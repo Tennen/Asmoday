@@ -148,3 +148,24 @@ Validation completed with:
 
 - `python3 -m compileall src tests`
 - `uv run pytest`
+
+## Delayed Hikvision recognition
+
+On the same host as Celestia, set these variables in `.env.local` to use
+camera recordings for one configured rule:
+
+- `VISION_SERVICE_RECORDING_RULE_ID` and `VISION_SERVICE_RECORDING_CAMERA_DEVICE_ID` select the rule and camera.
+- `VISION_SERVICE_RECORDING_SPOOL_DIRECTORY` points to Celestia's private `data/hikvision-media` directory.
+- `VISION_SERVICE_RECORDING_START_AT` sets the initial cutover time as RFC 3339 with a time zone.
+- `VISION_SERVICE_MINUTE_SNAPSHOT_DIRECTORY` receives one SDK JPEG per minute.
+- `VISION_SERVICE_RECORDING_GATEWAY_URL` defaults to `http://127.0.0.1:8080`.
+
+Each hour the worker processes footage through the previous hour boundary.
+YOLO samples at most two frames per second. A confirmed entry or exit can
+count as a visit, with successive crossings up to five minutes apart grouped
+together. The worker saves its progress and waits for Celestia to acknowledge
+the event and evidence before advancing.
+
+To switch back to RTSP, unset `VISION_SERVICE_RECORDING_RULE_ID` and restart
+Asmoday. Keep the original `VISION_SERVICE_MINUTE_SNAPSHOT_SOURCE` set to
+resume RTSP screenshots with that mode.

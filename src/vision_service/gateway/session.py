@@ -96,6 +96,10 @@ class GatewaySessionController:
         try:
             envelope = WebSocketEnvelope.model_validate(raw_message)
             request_id = envelope.request_id
+            if envelope.type == "telemetry_ack":
+                transport.confirm(request_id, (envelope.payload or {}).get("message"))
+                return
+
             logger.info(
                 "received websocket message type=%s request_id=%s",
                 envelope.type,

@@ -40,8 +40,7 @@ class MinuteSnapshotWriter:
         if self._slot == slot or (self._pending is not None and not self._pending.done()):
             return
         self._slot = slot
-        local_time = observed_at.astimezone()
-        target = self._directory / local_time.date().isoformat() / local_time.strftime("%H-%M%z.jpg")
+        target = minute_snapshot_path(self._directory, observed_at)
         self._pending = asyncio.create_task(asyncio.to_thread(self._save, target, frame))
 
     async def finish(self) -> None:
@@ -50,16 +49,29 @@ class MinuteSnapshotWriter:
 
     def _save(self, target: Path, frame: np.ndarray[Any, Any]) -> None:
         try:
-            self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            target.parent.mkdir(mode=0o700, exist_ok=True)
-            if target.exists():
-                return
-            jpeg = encode_frame(frame=frame, jpeg_quality=self._jpeg_quality)
-            with NamedTemporaryFile(dir=target.parent, prefix=".snapshot-") as pending:
-                pending.write(jpeg)
-                pending.flush()
-                os.link(pending.name, target)
-        except FileExistsError:
-            return
+            if not target.exists():
+                jpeg = encode_frame(frame=frame, jpeg_quality=self._jpeg_quality)
+                save_snapshot(target, jpeg)
         except Exception:
             logger.exception("failed to save minute snapshot path=%s", target)
+
+
+def minute_snapshot_path(directory: Path, observed_at: datetime) -> Path:
+    local_time = observed_at.astimezone()
+    return directory / local_time.date().isoformat() / local_time.strftime("%H-%M%z.jpg")
+
+
+def save_snapshot(target: Path, jpeg: bytes) -> None:
+    end = jpeg.rfind(b"\xff\xd9")
+    if not jpeg.startswith(b"\xff\xd8") or end < 2:
+        raise ValueError("invalid or incomplete JPEG snapshot")
+    # Some cameras append a vendor byte after the JPEG end marker.
+    jpeg = jpeg[:end + 2]
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=target.parent, prefix=".snapshot-") as pending:
+        pending.write(jpeg)
+        pending.flush()
+        try:
+            os.link(pending.name, target)
+        except FileExistsError:
+            pass

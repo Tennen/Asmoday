@@ -1,3 +1,4 @@
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -38,6 +39,13 @@ class Settings(BaseSettings):
     rtsp_reconnect_max_attempts: int = Field(default=3, ge=1)
     minute_snapshot_source: str | None = None
     minute_snapshot_directory: Path | None = None
+
+    recording_rule_id: str | None = None
+    recording_gateway_url: str = "http://127.0.0.1:8080"
+    recording_camera_device_id: str | None = None
+    recording_spool_directory: Path | None = None
+    recording_start_at: datetime | None = None
+    recording_state_directory: Path = Path("data/runtime/recorded-recognition")
 
     model_directory: Path = Field(
         default_factory=_default_model_directory,

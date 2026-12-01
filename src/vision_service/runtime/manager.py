@@ -1,7 +1,5 @@
 import asyncio
 import logging
-from dataclasses import asdict
-from datetime import UTC, datetime
 from uuid import uuid4
 
 from vision_service.contracts import (
@@ -10,10 +8,12 @@ from vision_service.contracts import (
     VisionRule,
 )
 from vision_service.gateway.transport import GatewayTransport, GatewayTransportError
+from vision_service.recording.worker import RecordingSource, RecordingWorker
 from vision_service.runtime.events import RuleEvent, RuleZoneUpdate
 from vision_service.runtime.telemetry import (
     build_evidence_callback_payload,
     build_event_callback_payload,
+    build_runtime_status,
     build_zone_update_callback_payload,
 )
 from vision_service.settings import Settings
@@ -23,6 +23,7 @@ from vision_service.vision.pipeline import RuleVisionWorker
 from vision_service.vision.stream import FrameStream, SharedRTSPStream
 
 logger = logging.getLogger(__name__)
+RuleWorker = RuleVisionWorker | RecordingWorker
 
 
 class RuntimeManager:
@@ -33,6 +34,7 @@ class RuntimeManager:
     ) -> None:
         self._settings = settings
         self._backend = backend
+        self._recording = RecordingSource(settings) if settings.recording_rule_id else None
         self._lock = asyncio.Lock()
         self._reconcile_lock = asyncio.Lock()
         self._desired_state: SyncRequest | None = None
@@ -41,11 +43,13 @@ class RuntimeManager:
         self._status_task: asyncio.Task[None] | None = None
         self._transport: GatewayTransport | None = None
         self._accepting_telemetry = False
-        self._workers: dict[str, RuleVisionWorker] = {}
+        self._workers: dict[str, RuleWorker] = {}
         self._streams: dict[str, SharedRTSPStream] = {}
         self._analysis_streams: dict[str, SharedInferenceStream] = {}
 
     async def start(self) -> None:
+        if self._recording is not None:
+            self._recording.start()
         if self._status_task is None:
             self._status_task = asyncio.create_task(self._status_loop())
             logger.info(
@@ -61,6 +65,8 @@ class RuntimeManager:
             except asyncio.CancelledError:
                 pass
             self._status_task = None
+        if self._recording is not None:
+            await self._recording.stop()
         await self.clear_session(reason="service stopping")
         logger.info("runtime manager stopped")
 
@@ -142,7 +148,10 @@ class RuntimeManager:
                 await worker.stop()
 
             reconciled_streams, streams_to_start, streams_to_stop = (
-                await self._plan_stream_reconcile(rules=desired_rules)
+                await self._plan_stream_reconcile(rules=[
+                    rule for rule in desired_rules
+                    if self._recording is None or not self._recording.matches(rule)
+                ])
             )
 
             for stream in streams_to_stop:
@@ -171,12 +180,14 @@ class RuntimeManager:
                         rule.stay_threshold_seconds,
                         rule.rtsp_source.url,
                     )
-                    self._workers[rule.id] = self._create_worker(
-                        rule=rule,
-                        frame_stream=self._analysis_streams[
-                            self._stream_key_for_rule(rule)
-                        ],
-                    )
+                    if self._recording is not None and self._recording.matches(rule):
+                        worker = RecordingWorker(rule, self._recording, self._backend, self._report_recording_event)
+                    else:
+                        worker = self._create_worker(
+                            rule=rule,
+                            frame_stream=self._analysis_streams[self._stream_key_for_rule(rule)],
+                        )
+                    self._workers[rule.id] = worker
 
                 new_workers = [self._workers[rule.id] for rule in workers_to_start]
 
@@ -215,83 +226,19 @@ class RuntimeManager:
             workers = list(self._workers.values())
             streams = list(self._streams.values())
 
-        worker_snapshots = [worker.snapshot() for worker in workers]
-        stream_snapshots = [stream.snapshot() for stream in streams]
-
-        if desired_state is None:
-            return RuntimeStatusPayload(
-                status="stopped",
-                message="awaiting websocket configuration from Gateway",
-                service_version=self._settings.service_version,
-                reported_at=datetime.now(tz=UTC),
-                runtime={
-                    "configured_rules": 0,
-                    "enabled_rules": 0,
-                    "active_streams": 0,
-                },
-            )
-
-        enabled_rules = [rule for rule in desired_state.rules if rule.enabled]
-        recognition_enabled = desired_state.recognition_enabled
-
-        if not recognition_enabled:
-            status = "stopped"
-            message = "recognition disabled by Gateway"
-        elif last_runtime_error:
-            status = "degraded"
-            message = last_runtime_error
-        elif last_delivery_error:
-            status = "degraded"
-            message = last_delivery_error
-        elif any(
-            snapshot.state == "degraded" or snapshot.last_error
-            for snapshot in worker_snapshots
-        ):
-            status = "degraded"
-            message = next(
-                (
-                    snapshot.last_error
-                    for snapshot in worker_snapshots
-                    if snapshot.last_error
-                ),
-                "one or more workers are degraded",
-            )
-        elif any(
-            snapshot.state == "degraded" or snapshot.last_error
-            for snapshot in stream_snapshots
-        ):
-            status = "degraded"
-            message = next(
-                (
-                    snapshot.last_error
-                    for snapshot in stream_snapshots
-                    if snapshot.last_error
-                ),
-                "one or more streams are degraded",
-            )
-        else:
-            status = "healthy"
-            message = (
-                f"tracking {len(stream_snapshots)} stream(s) across "
-                f"{len(worker_snapshots)} rule(s)"
-            )
-
-        return RuntimeStatusPayload(
-            status=status,
-            message=message,
+        return build_runtime_status(
+            desired_state=desired_state,
+            last_runtime_error=last_runtime_error,
+            last_delivery_error=last_delivery_error,
+            workers=[worker.snapshot() for worker in workers],
+            streams=[stream.snapshot() for stream in streams],
             service_version=self._settings.service_version,
-            reported_at=datetime.now(tz=UTC),
-            runtime={
-                "configured_rules": len(desired_state.rules),
-                "enabled_rules": len(enabled_rules),
-                "active_streams": sum(
-                    1
-                    for snapshot in stream_snapshots
-                    if snapshot.state in {"starting", "running"}
-                ),
-                "last_delivery_error": last_delivery_error,
-                "workers": [asdict(snapshot) for snapshot in worker_snapshots],
-            },
+            recording=self._recording.status(
+                next(
+                    (worker.processed_until for worker in workers if isinstance(worker, RecordingWorker)),
+                    None,
+                )
+            ) if self._recording is not None else None,
         )
 
     async def set_runtime_error(self, message: str) -> None:
@@ -315,33 +262,35 @@ class RuntimeManager:
         async with self._lock:
             self._last_delivery_error = None
 
-    async def report_rule_event(self, event: RuleEvent) -> str:
+    async def report_rule_event(self, event: RuleEvent, *, confirmed: bool = False) -> str:
         async with self._lock:
             desired_state = self._desired_state
             transport = self._transport if self._accepting_telemetry else None
 
         event_id = event.event_id or self._new_event_id()
         if transport is None:
+            if confirmed:
+                raise GatewayTransportError("Gateway is disconnected")
             return event_id
         if desired_state is None:
             raise RuntimeError("cannot emit events before configuration is applied")
 
         try:
-            await transport.send_events(
-                build_event_callback_payload(
-                    event=event,
-                    event_id=event_id,
-                )
-            )
+            event_payload = build_event_callback_payload(event=event, event_id=event_id)
+            if confirmed:
+                await transport.send_confirmed("rule_events", event_payload)
+            else:
+                await transport.send_events(event_payload)
 
             evidence_payload = build_evidence_callback_payload(
                 event=event,
                 event_id=event_id,
             )
             if evidence_payload is not None:
-                await transport.send_evidence(
-                    evidence_payload,
-                )
+                if confirmed:
+                    await transport.send_confirmed("evidence", evidence_payload)
+                else:
+                    await transport.send_evidence(evidence_payload)
         except GatewayTransportError as exc:
             logger.warning(
                 "rule event delivery failed rule_id=%s camera_device_id=%s "
@@ -430,7 +379,7 @@ class RuntimeManager:
     def _new_zone_update_id(self) -> str:
         return f"vision-zone-{uuid4()}"
 
-    async def _current_workers(self) -> list[RuleVisionWorker]:
+    async def _current_workers(self) -> list[RuleWorker]:
         async with self._lock:
             return list(self._workers.values())
 
@@ -442,13 +391,13 @@ class RuntimeManager:
         self,
         *,
         payload: SyncRequest,
-    ) -> tuple[list[RuleVisionWorker], list[RuleVisionWorker], list[VisionRule]]:
+    ) -> tuple[list[RuleWorker], list[RuleWorker], list[VisionRule]]:
         async with self._lock:
             existing_workers = list(self._workers.values())
 
         desired_rules = {rule.id: rule for rule in self._enabled_rules(payload)}
-        workers_to_stop: list[RuleVisionWorker] = []
-        workers_to_keep: list[RuleVisionWorker] = []
+        workers_to_stop: list[RuleWorker] = []
+        workers_to_keep: list[RuleWorker] = []
 
         for worker in existing_workers:
             desired_rule = desired_rules.pop(worker.rule_id, None)
@@ -536,6 +485,9 @@ class RuntimeManager:
             emit_zone_update=self.report_zone_update,
             frame_stream=frame_stream,
         )
+
+    async def _report_recording_event(self, event: RuleEvent) -> str:
+        return await self.report_rule_event(event, confirmed=True)
 
     async def _transport_for_send(self) -> GatewayTransport | None:
         async with self._lock:
