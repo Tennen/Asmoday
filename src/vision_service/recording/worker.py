@@ -1,17 +1,15 @@
 import asyncio
-import json
 import logging
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 
 from vision_service.contracts import VisionRule
-from vision_service.recording.crossings import Crossing, detect_crossings
-from vision_service.recording.hikvision import CLIP_OVERLAP, MEDIA_NAME, HikvisionMedia
+from vision_service.recording.checkpoint import Checkpoint, Clip, RecordingGap, RecordingWindow
+from vision_service.recording.crossings import Crossing, RecordingDecodeError, detect_crossings
+from vision_service.recording.hikvision import CLIP_OVERLAP, MEDIA_NAME, HikvisionMedia, HikvisionMediaError
 from vision_service.runtime.events import EventEvidence, RuleEvent
 from vision_service.settings import Settings
 from vision_service.vision.backend import VisionBackend
@@ -21,42 +19,8 @@ from vision_service.vision.pipeline import EmitRuleEvent, WorkerSnapshot, Worker
 logger = logging.getLogger(__name__)
 HOUR = timedelta(hours=1)
 VISIT_GAP = timedelta(minutes=5)
-RETRY_SECONDS = 30
-
-
-@dataclass(slots=True)
-class Checkpoint:
-    cursor: datetime
-    last_crossing: datetime | None = None
-
-    @classmethod
-    def read(cls, path: Path, start_at: datetime) -> "Checkpoint":
-        if not path.exists():
-            return cls(start_at)
-        data = json.loads(path.read_text())
-        if data["start_at"] != start_at.isoformat():
-            raise RuntimeError("recording start time differs from the saved checkpoint")
-        return cls(
-            datetime.fromisoformat(data["cursor"]),
-            datetime.fromisoformat(data["last_crossing"]) if data["last_crossing"] else None,
-        )
-
-    def save(self, path: Path, start_at: datetime) -> None:
-        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        data = {
-            "start_at": start_at.isoformat(),
-            "cursor": self.cursor.isoformat(),
-            "last_crossing": self.last_crossing.isoformat() if self.last_crossing else None,
-        }
-        temp_path: Path | None = None
-        try:
-            with NamedTemporaryFile(mode="w", dir=path.parent, prefix=".checkpoint-", delete=False) as temp:
-                temp_path = Path(temp.name)
-                json.dump(data, temp)
-            temp_path.replace(path)
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+CLIP_RETRY_DELAYS = (5, 15)
+SERVICE_RETRY_DELAYS = (30, 120, 300)
 
 
 class RecordingSource:
@@ -82,12 +46,13 @@ class RecordingSource:
             and rule.camera.device_id == self.settings.recording_camera_device_id
         )
 
-    def status(self, processed_until: datetime | None) -> dict:
+    def status(self, worker: "RecordingWorker | None") -> dict:
         return {
             "rule_id": self.settings.recording_rule_id,
             "last_snapshot_at": self.last_snapshot_at,
             "snapshot_error": self.snapshot_error,
-            "processed_until": processed_until,
+            "paused": self.settings.recording_paused,
+            **(worker.progress() if worker is not None else {}),
         }
 
     def start(self) -> None:
@@ -147,6 +112,7 @@ class RecordingWorker:
         self._last_frame_at: datetime | None = None
         self.processed_until: datetime | None = None
         self._emitted = 0
+        self._gaps: list[RecordingGap] = []
 
     @property
     def rule_id(self) -> str:
@@ -159,14 +125,30 @@ class RecordingWorker:
         return WorkerSnapshot(
             rule_id=self._rule.id,
             camera_device_id=self._rule.camera.device_id,
-            state=self._state,
+            state="degraded" if self._task is not None and self._gaps else self._state,
             active=self._task is not None,
             last_frame_at=self._last_frame_at,
-            last_error=self._last_error,
+            last_error=self._last_error or (
+                f"{len(self._gaps)} recording segment(s) remain unreadable" if self._gaps else None
+            ),
             emitted_threshold_events=self._emitted,
         )
 
+    def progress(self) -> dict:
+        return {
+            "processed_until": self.processed_until,
+            "last_completed_clip_end": self._last_frame_at,
+            "gap_count": len(self._gaps),
+            "recent_gaps": [gap.model_dump(mode="json") for gap in self._gaps[-5:]],
+        }
+
     async def start(self) -> None:
+        if self._source.settings.recording_paused:
+            checkpoint = Checkpoint.read(self._path, self._source.start_at)
+            self.processed_until = checkpoint.cursor
+            self._gaps = checkpoint.gaps
+            self._state = "stopped"
+            return
         if self._task is None:
             self._task = asyncio.create_task(self._run())
 
@@ -178,12 +160,12 @@ class RecordingWorker:
         self._state = "stopped"
 
     async def _run(self) -> None:
+        consecutive_errors = 0
         while True:
             try:
                 checkpoint = Checkpoint.read(self._path, self._source.start_at)
                 self.processed_until = checkpoint.cursor
-                self._last_error = None
-                self._state = "running"
+                self._gaps = checkpoint.gaps
                 now = datetime.now().astimezone()
                 hour = now.replace(minute=0, second=0, microsecond=0)
                 matured_end = hour - HOUR
@@ -191,36 +173,96 @@ class RecordingWorker:
                     cursor = checkpoint.cursor.astimezone()
                     end = cursor.replace(minute=0, second=0, microsecond=0) + HOUR
                     await self._process_window(checkpoint, min(end, matured_end))
+                    consecutive_errors = 0
+                self._last_error = None
+                self._state = "running"
                 await asyncio.sleep(max(1, (hour + HOUR).timestamp() - datetime.now().timestamp()))
             except Exception as exc:
+                delay = SERVICE_RETRY_DELAYS[min(consecutive_errors, len(SERVICE_RETRY_DELAYS) - 1)]
+                consecutive_errors += 1
                 self._last_error = str(exc)
                 self._state = "degraded"
-                logger.exception("Hikvision recording analysis failed rule_id=%s; will retry", self.rule_id)
-                await asyncio.sleep(RETRY_SECONDS)
+                logger.exception(
+                    "Hikvision recording worker paused rule_id=%s retry_in=%ss",
+                    self.rule_id, delay,
+                )
+                await asyncio.sleep(delay)
 
     async def _process_window(self, checkpoint: Checkpoint, end: datetime) -> None:
         start = checkpoint.cursor
-        scan_start = max(self._source.start_at, start - CLIP_OVERLAP)
-        clips = await self._source.media.list_clips(scan_start.astimezone(), end.astimezone())
+        window = checkpoint.window
+        if window is None:
+            scan_start = max(self._source.start_at, start - CLIP_OVERLAP)
+            clips = await self._source.media.list_clips(scan_start.astimezone(), end.astimezone())
+            window = RecordingWindow(end=end, clips=clips)
+            checkpoint.window = window
+            checkpoint.save(self._path)
+
         frames = 0
         previous_events = self._emitted
-        for clip_start, clip_end in clips:
-            async with self._source.media.export(suffix=".mp4", start=clip_start, end=clip_end) as clip:
-                count, events = await detect_crossings(
-                    clip, clip_start, clip_end, self._rule, self._source.settings, self._backend
-                )
-            frames += count
-            self._last_frame_at = clip_end
-            for crossing in events:
-                if crossing.observed_at >= start:
-                    await self._record_crossing(checkpoint, crossing)
-        checkpoint.cursor = end
-        checkpoint.save(self._path, self._source.start_at)
-        self.processed_until = end
+        initial_clip = window.next_clip
+        while window.next_clip < len(window.clips):
+            clip = window.clips[window.next_clip]
+            result = await self._read_clip(checkpoint, window, clip)
+            if result is not None:
+                count, events = result
+                for crossing in sorted(events, key=lambda item: item.observed_at):
+                    if crossing.observed_at >= start:
+                        await self._record_crossing(checkpoint, crossing)
+                frames += count
+                self._last_frame_at = clip[1]
+            window.next_clip += 1
+            window.media_attempts = 0
+            checkpoint.save(self._path)
+            self._last_error = None
+            self._state = "running"
+
+        checkpoint.cursor = window.end
+        checkpoint.window = None
+        checkpoint.save(self._path)
+        self.processed_until = checkpoint.cursor
         logger.info(
-            "processed Hikvision recording window rule_id=%s start=%s end=%s clips=%d samples=%d visits=%d",
-            self.rule_id, start.isoformat(), end.isoformat(), len(clips), frames, self._emitted - previous_events,
+            "processed Hikvision recording window rule_id=%s start=%s end=%s clips=%d samples=%d visits=%d gaps_total=%d",
+            self.rule_id, start.isoformat(), window.end.isoformat(), len(window.clips) - initial_clip,
+            frames, self._emitted - previous_events, len(checkpoint.gaps),
         )
+
+    async def _read_clip(
+        self, checkpoint: Checkpoint, window: RecordingWindow, clip: Clip
+    ) -> tuple[int, list[Crossing]] | None:
+        start, end = clip
+        while True:
+            try:
+                async with self._source.media.export(suffix=".mp4", start=start, end=end) as path:
+                    return await detect_crossings(
+                        path, start, end, self._rule, self._source.settings, self._backend
+                    )
+            except (RecordingDecodeError, HikvisionMediaError) as exc:
+                if isinstance(exc, HikvisionMediaError) and not exc.clip_failure:
+                    raise
+                attempt = window.media_attempts + 1
+                self._last_error = str(exc)
+                self._state = "degraded"
+                if attempt > len(CLIP_RETRY_DELAYS):
+                    if isinstance(exc, HikvisionMediaError):
+                        # A vendor download error alone cannot distinguish a bad
+                        # clip from an unreachable camera.
+                        async with self._source.media.export(suffix=".jpg"):
+                            pass
+                    checkpoint.gaps.append(RecordingGap(start=start, end=end, error=str(exc)))
+                    logger.error(
+                        "Hikvision recording gap rule_id=%s start=%s end=%s attempts=%d error=%s",
+                        self.rule_id, start.isoformat(), end.isoformat(), attempt, exc,
+                    )
+                    return None
+                window.media_attempts = attempt
+                checkpoint.save(self._path)
+                delay = CLIP_RETRY_DELAYS[attempt - 1]
+                logger.warning(
+                    "Hikvision clip retry rule_id=%s start=%s end=%s attempt=%d retry_in=%ss error=%s",
+                    self.rule_id, start.isoformat(), end.isoformat(), attempt, delay, exc,
+                )
+                await asyncio.sleep(delay)
 
     async def _record_crossing(self, checkpoint: Checkpoint, crossing: Crossing) -> None:
         at = crossing.observed_at
@@ -242,4 +284,4 @@ class RecordingWorker:
             ))
             self._emitted += 1
         checkpoint.last_crossing = at
-        checkpoint.save(self._path, self._source.start_at)
+        checkpoint.save(self._path)

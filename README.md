@@ -169,8 +169,14 @@ camera recordings for one configured rule:
 Each hour the worker processes footage through the previous hour boundary.
 YOLO samples at most two frames per second. A confirmed entry or exit can
 count as a visit, with successive crossings up to five minutes apart grouped
-together. The worker saves its progress and waits for Celestia to acknowledge
-the event and evidence before advancing.
+together. The worker saves progress for each clip and waits for Celestia to acknowledge
+the event and evidence before advancing. A clip that repeatedly fails to decode
+is recorded as a gap after three attempts so later clips can continue. The
+runtime reports the gap count and the most recent failed time ranges. Gateway
+or camera outages back off and resume from the pending clip.
+
+Set `VISION_SERVICE_RECORDING_PAUSED=true` and restart Asmoday to pause
+recording analysis while keeping SDK minute snapshots running.
 
 To switch back to RTSP, unset `VISION_SERVICE_RECORDING_RULE_ID` and restart
 Asmoday. Keep the original `VISION_SERVICE_MINUTE_SNAPSHOT_SOURCE` set to

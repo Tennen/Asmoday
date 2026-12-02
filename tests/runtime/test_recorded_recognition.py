@@ -51,7 +51,7 @@ async def test_crossings_are_retried_and_a_visit_survives_restart(tmp_path):
     source = RecordingSource(settings)
     worker = RecordingWorker(rule, source, VisionBackend(settings), emit)
     entry = Crossing(START, "enter_zone", b"evidence")
-    checkpoint = Checkpoint(START)
+    checkpoint = Checkpoint(start_at=START, cursor=START)
 
     with pytest.raises(RuntimeError, match="no acknowledgement"):
         await worker._record_crossing(checkpoint, entry)

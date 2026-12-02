@@ -11,6 +11,16 @@ CLIP_OVERLAP = timedelta(seconds=4)
 MEDIA_NAME = re.compile(r"[0-9a-f-]{36}\.(?:jpg|mp4)")
 
 
+class HikvisionMediaError(RuntimeError):
+    def __init__(self, action: str, status: int, detail: str) -> None:
+        super().__init__(f"{action} failed (HTTP {status}): {detail}")
+        self.clip_failure = (
+            action == "hikvision_export_recording"
+            and status == 502
+            and "HCNetSDK recording download failed (position=" in detail
+        )
+
+
 class HikvisionMedia:
     def __init__(self, gateway_url: str, device_id: str, spool: Path) -> None:
         url = urlsplit(gateway_url)
@@ -34,7 +44,7 @@ class HikvisionMedia:
                 json={"action": action, "params": params},
             )
         if response.is_error:
-            raise RuntimeError(f"{action} failed (HTTP {response.status_code}): {response.text[:1000]}")
+            raise HikvisionMediaError(action, response.status_code, response.text[:1000])
         result = response.json()["result"]
         if not result["accepted"]:
             raise RuntimeError(f"Hikvision command {action} was declined")

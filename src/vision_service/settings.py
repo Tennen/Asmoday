@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     minute_snapshot_archive_keep_days: int = Field(default=7, ge=1)
 
     recording_rule_id: str | None = None
+    recording_paused: bool = False
     recording_gateway_url: str = "http://127.0.0.1:8080"
     recording_camera_device_id: str | None = None
     recording_spool_directory: Path | None = None

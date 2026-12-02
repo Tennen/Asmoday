@@ -235,7 +235,7 @@ class RuntimeManager:
             service_version=self._settings.service_version,
             recording=self._recording.status(
                 next(
-                    (worker.processed_until for worker in workers if isinstance(worker, RecordingWorker)),
+                    (worker for worker in workers if isinstance(worker, RecordingWorker)),
                     None,
                 )
             ) if self._recording is not None else None,

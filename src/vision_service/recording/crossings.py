@@ -6,6 +6,7 @@ import cv2
 import supervision as sv
 
 from vision_service.contracts import VisionRule
+from vision_service.recording.program_stream import aligned_recording
 from vision_service.settings import Settings
 from vision_service.vision.backend import VisionBackend
 from vision_service.vision.zone import encode_annotated_frame, select_target_detections
@@ -46,10 +47,14 @@ class TrackSide:
         return crossed
 
 
+class RecordingDecodeError(RuntimeError):
+    pass
+
+
 class SampledVideo:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, preserve_initial_pts: bool) -> None:
         self.capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG)
-        self.first_pts: float | None = None
+        self.first_pts: float | None = 0.0 if preserve_initial_pts else None
         self.slot = -1
 
     def read(self):
@@ -62,7 +67,7 @@ class SampledVideo:
             if slot > self.slot:
                 success, frame = self.capture.retrieve()
                 if not success:
-                    raise RuntimeError("could not decode Hikvision video frame")
+                    raise RecordingDecodeError("could not decode Hikvision video frame")
                 self.slot = slot
                 return seconds, frame
         return None
@@ -76,7 +81,20 @@ async def detect_crossings(
     settings: Settings,
     backend: VisionBackend,
 ) -> tuple[int, list[Crossing]]:
-    video = SampledVideo(path)
+    with aligned_recording(path) as (stream, repaired):
+        return await _detect_crossings(stream, start, end, rule, settings, backend, repaired)
+
+
+async def _detect_crossings(
+    path: Path,
+    start: datetime,
+    end: datetime,
+    rule: VisionRule,
+    settings: Settings,
+    backend: VisionBackend,
+    repaired: bool,
+) -> tuple[int, list[Crossing]]:
+    video = SampledVideo(path, preserve_initial_pts=repaired)
     tracker = sv.ByteTrack()
     tracks: dict[int, TrackSide] = {}
     crossings: list[Crossing] = []
@@ -85,7 +103,7 @@ async def detect_crossings(
     right, bottom = zone.x + zone.width, zone.y + zone.height
     try:
         if not video.capture.isOpened():
-            raise RuntimeError("could not open exported Hikvision recording")
+            raise RecordingDecodeError("could not open exported Hikvision recording")
         while sample := video.read():
             seconds, frame = sample
             observed_at = start + timedelta(seconds=seconds)
@@ -117,8 +135,6 @@ async def detect_crossings(
                     ))
     finally:
         video.capture.release()
-    if samples < 2 and end - start >= timedelta(seconds=2):
-        raise RuntimeError("exported Hikvision recording has too few timestamped frames")
-    if samples == 0:
-        raise RuntimeError("exported Hikvision recording has no readable frames")
+    if samples == 0 or (samples < 2 and end - start >= timedelta(seconds=2)):
+        raise RecordingDecodeError(f"Hikvision recording produced {samples} timestamped sample(s)")
     return samples, crossings

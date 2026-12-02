@@ -1,0 +1,126 @@
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+
+from vision_service.contracts import VisionRule
+from vision_service.recording import worker
+from vision_service.recording.checkpoint import Checkpoint
+from vision_service.recording.crossings import RecordingDecodeError
+from vision_service.recording.program_stream import aligned_recording
+from vision_service.settings import Settings
+from vision_service.vision.backend import VisionBackend
+
+
+START = datetime.fromisoformat("2026-12-02T07:00:00+08:00")
+HOUR = START + timedelta(hours=1)
+
+
+def test_hikvision_pack_alignment_preserves_header_and_original(tmp_path):
+    vendor = b"IMKH" + bytes(36)
+    fragment = b"fragment" + b"\x00\x00\x01\xba" + bytes(10)
+    program_stream = b"\x00\x00\x01\xba\x44" + bytes(9) + b"video"
+    original = tmp_path / "source.mp4"
+    original.write_bytes(vendor + fragment + program_stream)
+
+    with aligned_recording(original) as (path, repaired):
+        assert repaired
+        assert path.read_bytes() == vendor + program_stream
+        assert original.read_bytes() == vendor + fragment + program_stream
+    assert not path.exists()
+
+    original.write_bytes(vendor + program_stream)
+    with aligned_recording(original) as (path, repaired):
+        assert path == original
+        assert not repaired
+
+
+class TestMedia:
+    __test__ = False
+
+    def __init__(self, clips):
+        self.clips = clips
+        self.read = []
+        self.index_requests = 0
+
+    async def list_clips(self, start, end):
+        self.index_requests += 1
+        return self.clips
+
+    @asynccontextmanager
+    async def export(self, *, suffix, start, end):
+        self.read.append((start, end))
+        yield Path("test.mp4")
+
+
+@pytest.fixture()
+def job(tmp_path):
+    settings = Settings(
+        recording_rule_id="cat-toilet",
+        recording_camera_device_id="camera",
+        recording_spool_directory=tmp_path,
+        recording_start_at=START,
+        recording_state_directory=tmp_path,
+        minute_snapshot_directory=tmp_path,
+    )
+    rule = VisionRule(
+        id="cat-toilet", name="Cat toilet", camera={"device_id": "camera"},
+        rtsp_source={"url": "rtsp://camera/stream"}, entity_selector={"value": "cat"},
+        zone={"x": .1, "y": .1, "width": .4, "height": .4}, stay_threshold_seconds=5,
+    )
+    source = worker.RecordingSource(settings)
+    source.media = TestMedia([
+        (START + timedelta(minutes=n), START + timedelta(minutes=n, seconds=10))
+        for n in (4, 8, 12)
+    ])
+    return worker.RecordingWorker(rule, source, VisionBackend(settings), AsyncMock()), source.media
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_clip_retries_three_times_then_later_clips_continue(job, monkeypatch):
+    task, media = job
+    first, failing, last = media.clips
+
+    async def detect(path, start, end, *args):
+        if (start, end) == failing:
+            raise RecordingDecodeError("invalid stream")
+        return 10, []
+
+    monkeypatch.setattr(worker, "detect_crossings", detect)
+    monkeypatch.setattr(worker, "CLIP_RETRY_DELAYS", (0, 0))
+    checkpoint = Checkpoint.read(task._path, START)
+    await task._process_window(checkpoint, HOUR)
+    persisted = Checkpoint.read(task._path, START)
+
+    assert media.read == [first, failing, failing, failing, last]
+    assert persisted.cursor == HOUR
+    assert persisted.window is None
+    assert len(persisted.gaps) == 1
+    assert (persisted.gaps[0].start, persisted.gaps[0].end) == failing
+
+
+@pytest.mark.asyncio
+async def test_recovery_resumes_the_pending_clip_without_repeating_the_prefix(job, monkeypatch):
+    task, media = job
+    first, problem, last = media.clips
+    outage = True
+
+    async def detect(path, start, end, *args):
+        if (start, end) == problem and outage:
+            raise worker.HikvisionMediaError("hikvision_export_recording", 502, "gateway unavailable")
+        return 10, []
+
+    monkeypatch.setattr(worker, "detect_crossings", detect)
+    with pytest.raises(worker.HikvisionMediaError):
+        await task._process_window(Checkpoint.read(task._path, START), HOUR)
+    persisted = Checkpoint.read(task._path, START)
+    assert persisted.cursor == START
+    assert persisted.window.next_clip == 1
+
+    outage = False
+    await task._process_window(persisted, HOUR)
+    assert media.index_requests == 1
+    assert media.read == [first, problem, problem, last]
+    assert Checkpoint.read(task._path, START).cursor == HOUR
