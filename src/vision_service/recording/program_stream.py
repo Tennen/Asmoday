@@ -11,6 +11,7 @@ HIKVISION_HEADER = b"IMKH"
 HEADER_BYTES = 40
 PACK_START = b"\x00\x00\x01\xba"
 MAX_PREFIX_BYTES = 1024 * 1024
+ALIGNED_FILE_PREFIX = ".aligned-"
 
 
 def find_pack(data: bytes) -> int:
@@ -41,7 +42,7 @@ def aligned_recording(path: Path) -> Iterator[tuple[Path, bool]]:
 
         # The SDK can prepend a fragment of the preceding pack after the
         # camera header. FFmpeg may then misidentify the video stream.
-        with NamedTemporaryFile(dir=path.parent, prefix=".aligned-", suffix=".mpg") as repaired:
+        with NamedTemporaryFile(dir=path.parent, prefix=ALIGNED_FILE_PREFIX, suffix=".mpg") as repaired:
             repaired.write(leading[:HEADER_BYTES])
             source.seek(pack)
             shutil.copyfileobj(source, repaired)

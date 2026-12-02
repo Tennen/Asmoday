@@ -167,7 +167,9 @@ camera recordings for one configured rule:
 - `VISION_SERVICE_RECORDING_GATEWAY_URL` defaults to `http://127.0.0.1:8080`.
 
 Each hour the worker processes footage through the previous hour boundary.
-YOLO samples at most two frames per second. A confirmed entry or exit can
+YOLO samples at most two frames per second. After analysis, Asmoday removes the
+downloaded recording and any temporary repair copy. Files left by a crash are
+cleaned from the media spool once expired. A confirmed entry or exit can
 count as a visit, with successive crossings up to five minutes apart grouped
 together. The worker saves progress for each clip and waits for Celestia to acknowledge
 the event and evidence before advancing. A clip that repeatedly fails to decode

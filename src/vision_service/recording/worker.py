@@ -9,7 +9,7 @@ import httpx
 from vision_service.contracts import VisionRule
 from vision_service.recording.checkpoint import Checkpoint, Clip, RecordingGap, RecordingWindow
 from vision_service.recording.crossings import Crossing, RecordingDecodeError, detect_crossings
-from vision_service.recording.hikvision import CLIP_OVERLAP, MEDIA_NAME, HikvisionMedia, HikvisionMediaError
+from vision_service.recording.hikvision import CLIP_OVERLAP, HikvisionMedia, HikvisionMediaError
 from vision_service.runtime.events import EventEvidence, RuleEvent
 from vision_service.settings import Settings
 from vision_service.vision.backend import VisionBackend
@@ -34,7 +34,6 @@ class RecordingSource:
         self.media = HikvisionMedia(settings.recording_gateway_url, device_id, spool)
         self.settings = settings
         self.start_at = start_at
-        self.spool = spool
         self.snapshot_directory = directory
         self.snapshot_error: str | None = None
         self.last_snapshot_at: datetime | None = None
@@ -73,7 +72,7 @@ class RecordingSource:
             if cleaned_hour != int(stamp // 3600):
                 cleaned_hour = int(stamp // 3600)
                 try:
-                    await asyncio.to_thread(self._cleanup_spool, stamp)
+                    await asyncio.to_thread(self.media.cleanup_stale_exports, stamp)
                 except OSError:
                     logger.exception("could not clean expired Hikvision media exports")
 
@@ -91,11 +90,6 @@ class RecordingSource:
                 await asyncio.sleep(10)
                 continue
             await asyncio.sleep(max(0, 60 - datetime.now().timestamp() % 60))
-
-    def _cleanup_spool(self, now: float) -> None:
-        for path in self.spool.glob("*"):
-            if MEDIA_NAME.fullmatch(path.name) and path.lstat().st_mtime < now - 7200:
-                path.unlink(missing_ok=True)
 
 
 class RecordingWorker:

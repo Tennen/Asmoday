@@ -1,14 +1,22 @@
 import re
+import shutil
+import stat
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+
 import httpx
+
+from vision_service.recording.program_stream import ALIGNED_FILE_PREFIX
 
 MAX_CLIP = timedelta(minutes=2)
 CLIP_OVERLAP = timedelta(seconds=4)
 MEDIA_NAME = re.compile(r"[0-9a-f-]{36}\.(?:jpg|mp4)")
+TEMP_VIDEO_NAME = re.compile(re.escape(ALIGNED_FILE_PREFIX) + r"[a-z0-9_]+\.mpg")
+EXPORT_JOB_NAME = re.compile(r"\.export-[0-9]+")
+EXPORT_EXPIRY = timedelta(hours=2)
 
 
 class HikvisionMediaError(RuntimeError):
@@ -59,6 +67,22 @@ class HikvisionMedia:
             records.extend(payload["recordings"])
             day += timedelta(days=1)
         return list(clip_ranges(records, start, end))
+
+    def cleanup_stale_exports(self, now: float) -> None:
+        cutoff = now - EXPORT_EXPIRY.total_seconds()
+        for path in self._spool.glob("*"):
+            try:
+                info = path.lstat()
+                if info.st_mtime >= cutoff:
+                    continue
+                if stat.S_ISDIR(info.st_mode) and EXPORT_JOB_NAME.fullmatch(path.name):
+                    shutil.rmtree(path)
+                elif stat.S_ISREG(info.st_mode) and (
+                    MEDIA_NAME.fullmatch(path.name) or TEMP_VIDEO_NAME.fullmatch(path.name)
+                ):
+                    path.unlink()
+            except FileNotFoundError:
+                continue
 
     @asynccontextmanager
     async def export(self, *, suffix: str, start: datetime | None = None, end: datetime | None = None):

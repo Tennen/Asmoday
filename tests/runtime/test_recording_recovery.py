@@ -124,3 +124,30 @@ async def test_recovery_resumes_the_pending_clip_without_repeating_the_prefix(jo
     assert media.index_requests == 1
     assert media.read == [first, problem, problem, last]
     assert Checkpoint.read(task._path, START).cursor == HOUR
+
+
+def test_recording_spool_cleans_expired_exports_and_repair_files(tmp_path):
+    import os
+    import time
+
+    from vision_service.recording.hikvision import HikvisionMedia
+
+    media = HikvisionMedia("http://127.0.0.1:8080", "camera", tmp_path)
+    now = time.time()
+    expired = now - 3 * 3600
+    old_recording = tmp_path / "ac3139b0-9dea-4ca1-9ae3-1e5e60d3796c.mp4"
+    repair_copy = tmp_path / ".aligned-x0z_graf.mpg"
+    old_job = tmp_path / ".export-12345"
+    active_job = tmp_path / ".export-67890"
+    unrelated = tmp_path / "manual-recording.mp4"
+    for directory in (old_job, active_job):
+        directory.mkdir()
+        (directory / "recording.mp4").write_bytes(b"video")
+    for video in (old_recording, repair_copy, unrelated):
+        video.write_bytes(b"video")
+    for path in (old_recording, repair_copy, old_job, unrelated):
+        os.utime(path, (expired, expired))
+
+    media.cleanup_stale_exports(now)
+
+    assert set(tmp_path.iterdir()) == {active_job, unrelated}
