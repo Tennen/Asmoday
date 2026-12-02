@@ -39,6 +39,9 @@ class Settings(BaseSettings):
     rtsp_reconnect_max_attempts: int = Field(default=3, ge=1)
     minute_snapshot_source: str | None = None
     minute_snapshot_directory: Path | None = None
+    minute_snapshot_archive_directory: Path | None = None
+    minute_snapshot_archive_volume_uuid: str | None = None
+    minute_snapshot_archive_keep_days: int = Field(default=7, ge=1)
 
     recording_rule_id: str | None = None
     recording_gateway_url: str = "http://127.0.0.1:8080"

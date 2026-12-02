@@ -95,7 +95,13 @@ Recommended workflow:
 - `VISION_SERVICE_MINUTE_SNAPSHOT_SOURCE`
   Optional RTSP address for one active stream, written without credentials. When a snapshot directory is configured, Asmoday saves the first available frame per minute from its existing capture.
 - `VISION_SERVICE_MINUTE_SNAPSHOT_DIRECTORY`
-  Local JPEG spool. Files are grouped by local date, and filenames include the time and UTC offset. `tool/archive-minute-snapshots.py` can move completed snapshots to a mounted macOS volume and expire dated archive files.
+  Local JPEG spool. Files are grouped by local date, and filenames include the time and UTC offset.
+- `VISION_SERVICE_MINUTE_SNAPSHOT_ARCHIVE_DIRECTORY`
+  Optional directory on a mounted macOS volume. Asmoday moves completed snapshots here on startup and at the top of each hour.
+- `VISION_SERVICE_MINUTE_SNAPSHOT_ARCHIVE_VOLUME_UUID`
+  Expected UUID of the archive volume. Asmoday keeps snapshots in the local spool when the configured disk is unavailable.
+- `VISION_SERVICE_MINUTE_SNAPSHOT_ARCHIVE_KEEP_DAYS`
+  Number of local calendar days to retain in the local spool and archive, including today. Defaults to `7`. Local cleanup runs on startup and each hour, even if archive access stalls.
 - `VISION_SERVICE_PORT`
   HTTP listen port for the service.
 

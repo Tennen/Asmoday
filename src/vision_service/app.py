@@ -8,6 +8,7 @@ from vision_service.api import router
 from vision_service.container import ServiceContainer
 from vision_service.gateway.session import GatewaySessionController
 from vision_service.runtime.manager import RuntimeManager
+from vision_service.runtime.snapshot_archive import SnapshotArchive
 from vision_service.settings import get_settings
 from vision_service.vision.backend import VisionBackend
 
@@ -48,9 +49,14 @@ async def lifespan(app: FastAPI):
     app.state.container = container
 
     await container.manager.start()
+    archive = SnapshotArchive.for_settings(settings)
+    if archive is not None:
+        archive.start()
     try:
         yield
     finally:
+        if archive is not None:
+            archive.stop()
         await container.manager.stop()
 
 
