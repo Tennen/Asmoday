@@ -12,6 +12,7 @@ from vision_service.contracts import (
     ModelSelectionResponse,
 )
 from vision_service.settings import Settings
+from vision_service.vision.autorelease import autorelease_pool
 
 
 @dataclass(slots=True, frozen=True)
@@ -29,9 +30,12 @@ class DetectionBatch:
     ) -> "DetectionBatch":
         import supervision as sv
 
+        # Transferring MPS predictions to NumPy can create Metal temporaries.
+        with autorelease_pool():
+            detections = sv.Detections.from_ultralytics(result)
         return cls(
             result=result,
-            detections=sv.Detections.from_ultralytics(result),
+            detections=detections,
             labels=dict(labels),
         )
 
@@ -251,12 +255,14 @@ class VisionBackend:
         )
 
     def _predict(self, model: Any, frame: Any) -> Any:
-        results = model.predict(
-            source=frame,
-            conf=self._settings.model_confidence_threshold,
-            device=self._settings.model_device,
-            verbose=False,
-        )
+        # Drain Metal temporaries on the executor thread that created them.
+        with autorelease_pool():
+            results = model.predict(
+                source=frame,
+                conf=self._settings.model_confidence_threshold,
+                device=self._settings.model_device,
+                verbose=False,
+            )
         if not results:
             raise RuntimeError("model returned no detection results")
         return results[0]
