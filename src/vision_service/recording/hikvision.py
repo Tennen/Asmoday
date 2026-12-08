@@ -12,6 +12,7 @@ import httpx
 from vision_service.recording.program_stream import ALIGNED_FILE_PREFIX
 
 MAX_CLIP = timedelta(minutes=2)
+MIN_EXPORT_DURATION = timedelta(seconds=8)
 CLIP_OVERLAP = timedelta(seconds=4)
 MEDIA_NAME = re.compile(r"[0-9a-f-]{36}\.(?:jpg|mp4)")
 TEMP_VIDEO_NAME = re.compile(re.escape(ALIGNED_FILE_PREFIX) + r"[a-z0-9_]+\.mpg")
@@ -22,10 +23,10 @@ EXPORT_EXPIRY = timedelta(hours=2)
 class HikvisionMediaError(RuntimeError):
     def __init__(self, action: str, status: int, detail: str) -> None:
         super().__init__(f"{action} failed (HTTP {status}): {detail}")
-        self.clip_failure = (
-            action == "hikvision_export_recording"
-            and status == 502
-            and "HCNetSDK recording download failed (position=" in detail
+        recording_error = action == "hikvision_export_recording" and status == 502
+        self.empty_export = recording_error and "Hikvision media export produced an empty file" in detail
+        self.clip_failure = self.empty_export or (
+            recording_error and "HCNetSDK recording download failed (position=" in detail
         )
 
 

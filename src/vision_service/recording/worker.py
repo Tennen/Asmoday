@@ -9,7 +9,12 @@ import httpx
 from vision_service.contracts import VisionRule
 from vision_service.recording.checkpoint import Checkpoint, Clip, RecordingGap, RecordingWindow
 from vision_service.recording.crossings import Crossing, RecordingDecodeError, detect_crossings
-from vision_service.recording.hikvision import CLIP_OVERLAP, HikvisionMedia, HikvisionMediaError
+from vision_service.recording.hikvision import (
+    CLIP_OVERLAP,
+    MIN_EXPORT_DURATION,
+    HikvisionMedia,
+    HikvisionMediaError,
+)
 from vision_service.runtime.events import EventEvidence, RuleEvent
 from vision_service.settings import Settings
 from vision_service.vision.backend import VisionBackend
@@ -201,7 +206,7 @@ class RecordingWorker:
             if result is not None:
                 count, events = result
                 for crossing in sorted(events, key=lambda item: item.observed_at):
-                    if crossing.observed_at >= start:
+                    if start <= crossing.observed_at < clip[1]:
                         await self._record_crossing(checkpoint, crossing)
                 frames += count
                 self._last_frame_at = clip[1]
@@ -225,11 +230,19 @@ class RecordingWorker:
         self, checkpoint: Checkpoint, window: RecordingWindow, clip: Clip
     ) -> tuple[int, list[Crossing]] | None:
         start, end = clip
+        export_end = max(end, start + MIN_EXPORT_DURATION)
+        if export_end > end:
+            # Hour boundaries can leave a tail too short for the SDK to export.
+            # Wait for the additional decode context to reach the same delay.
+            ready_at = export_end + HOUR
+            delay = (ready_at - datetime.now(tz=ready_at.tzinfo)).total_seconds()
+            if delay > 0:
+                await asyncio.sleep(delay)
         while True:
             try:
-                async with self._source.media.export(suffix=".mp4", start=start, end=end) as path:
+                async with self._source.media.export(suffix=".mp4", start=start, end=export_end) as path:
                     return await detect_crossings(
-                        path, start, end, self._rule, self._source.settings, self._backend
+                        path, start, export_end, self._rule, self._source.settings, self._backend
                     )
             except (RecordingDecodeError, HikvisionMediaError) as exc:
                 if isinstance(exc, HikvisionMediaError) and not exc.clip_failure:
@@ -238,7 +251,7 @@ class RecordingWorker:
                 self._last_error = str(exc)
                 self._state = "degraded"
                 if attempt > len(CLIP_RETRY_DELAYS):
-                    if isinstance(exc, HikvisionMediaError):
+                    if isinstance(exc, HikvisionMediaError) and not exc.empty_export:
                         # A vendor download error alone cannot distinguish a bad
                         # clip from an unreachable camera.
                         async with self._source.media.export(suffix=".jpg"):

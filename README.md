@@ -172,10 +172,12 @@ downloaded recording and any temporary repair copy. Files left by a crash are
 cleaned from the media spool once expired. A confirmed entry or exit can
 count as a visit, with successive crossings up to five minutes apart grouped
 together. The worker saves progress for each clip and waits for Celestia to acknowledge
-the event and evidence before advancing. A clip that repeatedly fails to decode
-is recorded as a gap after three attempts so later clips can continue. The
-runtime reports the gap count and the most recent failed time ranges. Gateway
-or camera outages back off and resume from the pending clip.
+the event and evidence before advancing. For clips shorter than eight seconds,
+the worker requests extra footage for decoding and reports crossings within the
+original time range. Empty exports and clips that fail to decode are recorded as
+gaps after three attempts so later clips can continue. The runtime reports the
+gap count and the most recent failed time ranges. Gateway or camera outages back
+off and resume from the pending clip.
 
 Set `VISION_SERVICE_RECORDING_PAUSED=true` and restart Asmoday to pause
 recording analysis while keeping SDK minute snapshots running.

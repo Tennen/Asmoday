@@ -8,7 +8,8 @@ import pytest
 from vision_service.contracts import VisionRule
 from vision_service.recording import worker
 from vision_service.recording.checkpoint import Checkpoint
-from vision_service.recording.crossings import RecordingDecodeError
+from vision_service.recording.crossings import Crossing, RecordingDecodeError
+from vision_service.recording.hikvision import MIN_EXPORT_DURATION, HikvisionMediaError
 from vision_service.recording.program_stream import aligned_recording
 from vision_service.settings import Settings
 from vision_service.vision.backend import VisionBackend
@@ -79,9 +80,18 @@ def job(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_clip_retries_three_times_then_later_clips_continue(job, monkeypatch):
+@pytest.mark.parametrize("empty_export", [False, True])
+async def test_an_unreadable_clip_retries_three_times_then_later_clips_continue(job, monkeypatch, empty_export):
     task, media = job
     first, failing, last = media.clips
+    export_clip = media.export
+
+    @asynccontextmanager
+    async def export(*, suffix, start, end):
+        async with export_clip(suffix=suffix, start=start, end=end) as path:
+            if empty_export and (start, end) == failing:
+                raise HikvisionMediaError("hikvision_export_recording", 502, "Hikvision media export produced an empty file")
+            yield path
 
     async def detect(path, start, end, *args):
         if (start, end) == failing:
@@ -89,6 +99,7 @@ async def test_an_unreadable_clip_retries_three_times_then_later_clips_continue(
         return 10, []
 
     monkeypatch.setattr(worker, "detect_crossings", detect)
+    monkeypatch.setattr(media, "export", export)
     monkeypatch.setattr(worker, "CLIP_RETRY_DELAYS", (0, 0))
     checkpoint = Checkpoint.read(task._path, START)
     await task._process_window(checkpoint, HOUR)
@@ -99,6 +110,27 @@ async def test_an_unreadable_clip_retries_three_times_then_later_clips_continue(
     assert persisted.window is None
     assert len(persisted.gaps) == 1
     assert (persisted.gaps[0].start, persisted.gaps[0].end) == failing
+
+
+@pytest.mark.asyncio
+async def test_short_hour_tail_uses_extra_decode_context_without_reporting_the_next_hour(job, monkeypatch):
+    task, media = job
+    start = HOUR - timedelta(seconds=1)
+    padded_end = start + MIN_EXPORT_DURATION
+    media.clips = [(start, HOUR)]
+
+    async def detect(path, start, end, *args):
+        assert end == padded_end
+        return 16, [Crossing(HOUR, "enter_zone", b"evidence")]
+
+    monkeypatch.setattr(worker, "detect_crossings", detect)
+    await task._process_window(Checkpoint.read(task._path, START), HOUR)
+
+    assert media.read == [(start, padded_end)]
+    assert task._emit.await_count == 0
+    persisted = Checkpoint.read(task._path, START)
+    assert persisted.cursor == HOUR
+    assert persisted.gaps == []
 
 
 @pytest.mark.asyncio
