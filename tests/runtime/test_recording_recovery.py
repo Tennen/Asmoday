@@ -46,7 +46,7 @@ class TestMedia:
         self.read = []
         self.index_requests = 0
 
-    async def list_clips(self, start, end):
+    async def list_completed_clips(self, after, through, *, not_before):
         self.index_requests += 1
         return self.clips
 
@@ -131,6 +131,21 @@ async def test_short_hour_tail_uses_extra_decode_context_without_reporting_the_n
     persisted = Checkpoint.read(task._path, START)
     assert persisted.cursor == HOUR
     assert persisted.gaps == []
+
+
+@pytest.mark.asyncio
+async def test_deferred_recording_reports_crossings_before_the_batch_boundary(job, monkeypatch):
+    task, media = job
+    crossing_at = HOUR - timedelta(seconds=1)
+    media.clips = [(HOUR - timedelta(seconds=15), HOUR + timedelta(seconds=30))]
+    monkeypatch.setattr(worker, "detect_crossings", AsyncMock(return_value=(20, [
+        Crossing(crossing_at, "enter_zone", b"evidence")
+    ])))
+
+    checkpoint = Checkpoint(start_at=START, cursor=HOUR)
+    await task._process_window(checkpoint, HOUR + timedelta(hours=1))
+
+    assert task._emit.await_args.args[0].observed_at == crossing_at
 
 
 @pytest.mark.asyncio

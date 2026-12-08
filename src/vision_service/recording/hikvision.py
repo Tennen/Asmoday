@@ -59,15 +59,18 @@ class HikvisionMedia:
             raise RuntimeError(f"Hikvision command {action} was declined")
         return result["payload"]
 
-    async def list_clips(self, start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
-        day = start.date()
-        last_day = (end - timedelta(seconds=1)).date()
+    async def list_completed_clips(
+        self, after: datetime, through: datetime, *, not_before: datetime
+    ) -> list[tuple[datetime, datetime]]:
+        # A recording that ended today may be indexed under yesterday's date.
+        day = after.date() - timedelta(days=1)
+        last_day = through.date()
         records = []
         while day <= last_day:
             payload = await self._command("list_recordings", 30, date=day.isoformat())
             records.extend(payload["recordings"])
             day += timedelta(days=1)
-        return list(clip_ranges(records, start, end))
+        return list(completed_recording_clips(records, after, through, not_before=not_before))
 
     def cleanup_stale_exports(self, now: float) -> None:
         cutoff = now - EXPORT_EXPIRY.total_seconds()
@@ -107,26 +110,22 @@ class HikvisionMedia:
             path.unlink(missing_ok=True)
 
 
-def clip_ranges(
-    records: list[dict], start: datetime, end: datetime
+def completed_recording_clips(
+    records: list[dict], after: datetime, through: datetime, *, not_before: datetime
 ) -> Iterator[tuple[datetime, datetime]]:
-    candidates = sorted(
-        (max(start, datetime.fromisoformat(item["start"])),
-         min(end, datetime.fromisoformat(item["end"])))
-        for item in records
-    )
-    merged: list[tuple[datetime, datetime]] = []
-    for left, right in candidates:
-        if right <= left:
-            continue
-        if merged and left <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], right))
-        else:
-            merged.append((left, right))
+    completed = set()
+    for item in records:
+        end = datetime.fromisoformat(item["end"])
+        if after < end <= through:
+            start = max(not_before, datetime.fromisoformat(item["start"]))
+            if start < end:
+                completed.add((start, end))
 
-    for left, right in merged:
+    for left, right in sorted(completed):
         while right - left > MAX_CLIP:
-            yield left, left + MAX_CLIP
-            left += MAX_CLIP - CLIP_OVERLAP
+            # Keep enough footage for the final download, including the overlap.
+            boundary = min(left + MAX_CLIP, right - MIN_EXPORT_DURATION + CLIP_OVERLAP)
+            yield left, boundary
+            left = boundary - CLIP_OVERLAP
         if right - left >= timedelta(seconds=1):
             yield left, right

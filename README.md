@@ -166,7 +166,10 @@ camera recordings for one configured rule:
 - `VISION_SERVICE_MINUTE_SNAPSHOT_DIRECTORY` receives one SDK JPEG per minute.
 - `VISION_SERVICE_RECORDING_GATEWAY_URL` defaults to `http://127.0.0.1:8080`.
 
-Each hour the worker processes footage through the previous hour boundary.
+Each hour the worker lists recordings and selects those that ended by the
+previous hour boundary. Recordings spanning that boundary are processed in the
+next eligible batch. Recordings longer than the SDK export limit are downloaded
+in overlapping pieces.
 YOLO samples at most two frames per second. After analysis, Asmoday removes the
 downloaded recording and any temporary repair copy. Files left by a crash are
 cleaned from the media spool once expired. A confirmed entry or exit can

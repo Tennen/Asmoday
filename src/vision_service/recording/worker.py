@@ -10,7 +10,6 @@ from vision_service.contracts import VisionRule
 from vision_service.recording.checkpoint import Checkpoint, Clip, RecordingGap, RecordingWindow
 from vision_service.recording.crossings import Crossing, RecordingDecodeError, detect_crossings
 from vision_service.recording.hikvision import (
-    CLIP_OVERLAP,
     MIN_EXPORT_DURATION,
     HikvisionMedia,
     HikvisionMediaError,
@@ -191,8 +190,9 @@ class RecordingWorker:
         start = checkpoint.cursor
         window = checkpoint.window
         if window is None:
-            scan_start = max(self._source.start_at, start - CLIP_OVERLAP)
-            clips = await self._source.media.list_clips(scan_start.astimezone(), end.astimezone())
+            clips = await self._source.media.list_completed_clips(
+                start.astimezone(), end.astimezone(), not_before=self._source.start_at,
+            )
             window = RecordingWindow(end=end, clips=clips)
             checkpoint.window = window
             checkpoint.save(self._path)
@@ -206,7 +206,7 @@ class RecordingWorker:
             if result is not None:
                 count, events = result
                 for crossing in sorted(events, key=lambda item: item.observed_at):
-                    if start <= crossing.observed_at < clip[1]:
+                    if self._source.start_at <= crossing.observed_at < clip[1]:
                         await self._record_crossing(checkpoint, crossing)
                 frames += count
                 self._last_frame_at = clip[1]
@@ -232,7 +232,7 @@ class RecordingWorker:
         start, end = clip
         export_end = max(end, start + MIN_EXPORT_DURATION)
         if export_end > end:
-            # Hour boundaries can leave a tail too short for the SDK to export.
+            # A short recording or an older saved plan may need more decode context.
             # Wait for the additional decode context to reach the same delay.
             ready_at = export_end + HOUR
             delay = (ready_at - datetime.now(tz=ready_at.tzinfo)).total_seconds()

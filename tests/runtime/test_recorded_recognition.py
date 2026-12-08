@@ -5,7 +5,7 @@ import pytest
 
 from vision_service.contracts import VisionRule
 from vision_service.recording.crossings import Crossing
-from vision_service.recording.hikvision import clip_ranges
+from vision_service.recording.hikvision import HikvisionMedia, completed_recording_clips
 from vision_service.recording.worker import Checkpoint, RecordingSource, RecordingWorker
 from vision_service.settings import Settings
 from vision_service.vision.backend import VisionBackend
@@ -14,22 +14,47 @@ from vision_service.vision.backend import VisionBackend
 START = datetime.fromisoformat("2026-12-01T19:00:00+08:00")
 
 
-def test_clip_ranges_keep_a_boundary_overlap_and_skip_camera_gaps():
-    def record(left, right):
-        return {
-            "start": (START + timedelta(seconds=left)).isoformat(),
-            "end": (START + timedelta(seconds=right)).isoformat(),
-        }
+def recorded(start, end):
+    return {"start": start.isoformat(), "end": end.isoformat()}
 
-    result = clip_ranges(
-        [record(-10, 65), record(45, 165), record(540, 545)],
-        START,
-        START + timedelta(seconds=600),
-    )
-    assert [
-        ((left - START).total_seconds(), (right - START).total_seconds())
-        for left, right in result
-    ] == [(0, 120), (116, 165), (540, 545)]
+
+def test_crossing_the_hour_defers_the_entire_recording():
+    boundary = START + timedelta(hours=1)
+    start = boundary - timedelta(seconds=1)
+    end = boundary + timedelta(seconds=70)
+    records = [recorded(start, end)]
+
+    assert list(completed_recording_clips(records, START, boundary, not_before=START)) == []
+    assert list(completed_recording_clips(records, boundary, boundary + timedelta(hours=1), not_before=START)) == [(start, end)]
+
+
+def test_long_recordings_keep_sdk_overlap_and_avoid_a_short_tail():
+    end = START + timedelta(seconds=121)
+    following_end = end + timedelta(seconds=30)
+    records = [recorded(START, end), recorded(end, following_end)]
+
+    clips = list(completed_recording_clips(records, START, following_end, not_before=START))
+
+    assert clips == [
+        (START, START + timedelta(seconds=117)),
+        (START + timedelta(seconds=113), end),
+        (end, following_end),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_midnight_batch_includes_recordings_indexed_the_previous_day(tmp_path, monkeypatch):
+    media = HikvisionMedia("http://127.0.0.1:8080", "camera", tmp_path)
+    midnight = START.replace(hour=0) + timedelta(days=1)
+    start = midnight - timedelta(seconds=50)
+    end = midnight + timedelta(minutes=1)
+    command = AsyncMock(return_value={"recordings": [recorded(start, end)]})
+    monkeypatch.setattr(media, "_command", command)
+
+    clips = await media.list_completed_clips(midnight, midnight + timedelta(hours=1), not_before=START)
+
+    assert [call.kwargs["date"] for call in command.await_args_list] == ["2026-12-01", "2026-12-02"]
+    assert clips == [(start, end)]
 
 
 @pytest.mark.asyncio
